@@ -23,6 +23,33 @@ async function syncSerial(client, table) {
     );
 }
 
+function placeValues(building) {
+    const name = String(building.name || '').slice(0, 100);
+    const category = String(building.category || '校园建筑').slice(0, 50);
+    const height = Math.min(999.99, Math.max(0, Number(building.height) || 0));
+    return {
+        name,
+        category,
+        height: Math.round(height * 100) / 100,
+        osmId: String(building.osmId),
+        heightExplicit: Boolean(building.heightExplicit),
+        geojson: JSON.stringify({ type: 'Polygon', coordinates: [building.ring] })
+    };
+}
+
+async function withSavepoint(client, label, fn) {
+    await client.query('SAVEPOINT place_row');
+    try {
+        await fn();
+        await client.query('RELEASE SAVEPOINT place_row');
+        return true;
+    } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT place_row');
+        console.warn(`跳过${label}：${err.message}`);
+        return false;
+    }
+}
+
 async function columnExists(db, table, column) {
     const result = await db.query(
         `SELECT 1 FROM information_schema.columns
@@ -73,11 +100,25 @@ async function importOsm(pool) {
         }));
         const { matches, fresh } = matchManualPlaces(manualPlaces, parsed.buildings);
 
+        let written = 0;
+        let skipped = 0;
         for (const match of matches) {
-            await updatePlace(client, match.placeId, match.building, manualPlaces.find(place => place.id === match.placeId));
+            const existing = manualPlaces.find(place => place.id === match.placeId);
+            const ok = await withSavepoint(client, match.building.name || match.building.osmId, () =>
+                updatePlace(client, match.placeId, match.building, existing)
+            );
+            if (ok) written += 1;
+            else skipped += 1;
         }
         for (const building of fresh) {
-            await insertPlace(client, building);
+            const ok = await withSavepoint(client, building.name || building.osmId, () =>
+                insertPlace(client, building)
+            );
+            if (ok) written += 1;
+            else skipped += 1;
+        }
+        if (written === 0) {
+            throw new Error('没有建筑写入成功');
         }
 
         const keepIds = parsed.buildings.map(building => building.osmId);
@@ -158,6 +199,8 @@ async function importOsm(pool) {
             buildings: parsed.buildings.length,
             matched: matches.length,
             added: fresh.length,
+            written,
+            skipped,
             removed: removed.rowCount,
             junctions: roads.junctions.length,
             roads: edgeRows.length,
@@ -172,43 +215,47 @@ async function importOsm(pool) {
 }
 
 async function updatePlace(client, id, building, existing) {
+    const values = placeValues(building);
     const keepHeight = !building.heightExplicit && existing && existing.height != null;
     const keepCategory = existing && existing.category && existing.category !== '校园建筑';
     await client.query(
         `UPDATE locations SET
-            osm_id = $2,
+            osm_id = $2::text,
             kind = 'place',
             name = CASE
-                WHEN $3 IS NOT NULL AND btrim($3) <> '' AND (name IS NULL OR btrim(name) = '') THEN $3
+                WHEN btrim($3::text) <> '' AND (name IS NULL OR btrim(name) = '') THEN $3::varchar(100)
                 ELSE name
             END,
-            category = CASE WHEN $4::boolean THEN category ELSE $5 END,
-            height = CASE WHEN $6::boolean THEN height ELSE $7 END,
-            footprint = ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8), 4326)),
-            longitude = ST_X(ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8), 4326)))),
-            latitude = ST_Y(ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8), 4326))))
-         WHERE id = $1`,
+            category = CASE WHEN $4::boolean THEN category ELSE $5::varchar(50) END,
+            height = CASE WHEN $6::boolean THEN height ELSE $7::numeric END,
+            footprint = ST_Multi(ST_CollectionExtract(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8::text), 4326)), 3)),
+            longitude = ST_X(ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8::text), 4326))))::numeric(10,7),
+            latitude = ST_Y(ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8::text), 4326))))::numeric(10,7)
+         WHERE id = $1::int`,
         [
             id,
-            building.osmId,
-            building.name,
+            values.osmId,
+            values.name,
             keepCategory,
-            building.category,
+            values.category,
             keepHeight,
-            building.height,
-            JSON.stringify({ type: 'Polygon', coordinates: [building.ring] })
+            values.height,
+            values.geojson
         ]
     );
 }
 
 async function insertPlace(client, building) {
+    const values = placeValues(building);
     await client.query(
         `INSERT INTO locations (name, category, longitude, latitude, height, description, osm_id, kind, footprint)
-         SELECT $1, $2,
-                ST_X(center), ST_Y(center), $3, '', $4, 'place', geom
+         SELECT $1::varchar(100), $2::varchar(50),
+                ST_X(center)::numeric(10,7), ST_Y(center)::numeric(10,7),
+                $3::numeric, ''::text, $4::text, 'place',
+                ST_Multi(ST_CollectionExtract(geom, 3))
          FROM (
-            SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326)) AS geom,
-                   ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326))) AS center
+            SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5::text), 4326)) AS geom,
+                   ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5::text), 4326))) AS center
          ) AS shape
          ON CONFLICT (osm_id) DO UPDATE SET
             name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE locations.name END,
@@ -219,12 +266,12 @@ async function insertPlace(client, building) {
             latitude = EXCLUDED.latitude,
             kind = 'place'`,
         [
-            building.name || '',
-            building.category,
-            building.height,
-            building.osmId,
-            JSON.stringify({ type: 'Polygon', coordinates: [building.ring] }),
-            building.heightExplicit
+            values.name,
+            values.category,
+            values.height,
+            values.osmId,
+            values.geojson,
+            values.heightExplicit
         ]
     );
 }
@@ -262,7 +309,7 @@ async function main() {
         }
         console.log('正在从 OpenStreetMap 读取湘大校园…');
         const summary = await importOsm(pool);
-        console.log(`完成：建筑 ${summary.buildings} 栋（沿用已有地点 ${summary.matched}，新写入 ${summary.added}，移除过期 ${summary.removed}）`);
+        console.log(`完成：建筑 ${summary.buildings} 栋（写入 ${summary.written}，跳过 ${summary.skipped}，沿用已有地点 ${summary.matched}，移除过期 ${summary.removed}）`);
         console.log(`路网路口 ${summary.junctions} 个，路段 ${summary.roads} 条，建筑接入 ${summary.connectors} 条`);
         console.log('点评、照片和失物招领已保留。手画的旧路段已替换成步行路。');
     } finally {
