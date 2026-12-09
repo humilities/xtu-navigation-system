@@ -246,14 +246,14 @@ async function main() {
         console.log(`路网路口 ${summary.junctions} 个，路段 ${summary.roads} 条，建筑接入 ${summary.connectors} 条`);
         console.log('点评、照片和失物招领已保留。手画的旧路段已替换成步行路。');
     } finally {
-        await pool.end();
+        await pool.end().catch(() => {});
     }
 }
 
 if (require.main === module) {
     main().catch(err => {
         console.error('同步失败：', err.message);
-        process.exit(1);
+        process.exitCode = 1;
     });
 }
 
