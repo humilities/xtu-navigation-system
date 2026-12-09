@@ -5,6 +5,8 @@ const cors = require('cors');
 const path = require('path');
 const multer = require('multer');
 const { findShortestPath, assembleRouteGeometry } = require('./navigation');
+const { ensureMapSchema } = require('./osm');
+const { importOsm } = require('./import-osm');
 
 const app = express();
 const upload = multer({ dest: 'uploads/' });
@@ -53,12 +55,19 @@ const adminAuth = (req, res, next) => {
 // 1. 公共接口 (所有人可用)
 // ==========================================
 
-// 获取所有建筑 (用于 Mapbox 渲染)
+// 获取所有建筑 (用于地图渲染)。路口只参与算路，不返回给地图。
 app.get('/api/map/buildings', async (req, res) => {
     try {
-        const result = await pool.query('SELECT * FROM locations ORDER BY id ASC');
+        const result = await pool.query(`
+            SELECT id, name, category, description, longitude, latitude, height, kind,
+                   ST_AsGeoJSON(footprint) AS footprint
+            FROM locations
+            WHERE COALESCE(kind, 'place') <> 'junction'
+            ORDER BY id ASC
+        `);
         res.json(result.rows);
     } catch (err) {
+        console.error(err);
         res.status(500).json({ error: '无法获取建筑列表' });
     }
 });
@@ -70,12 +79,16 @@ app.get('/api/locations/search', async (req, res) => {
     if (!keyword) return res.json([]);
     try {
         const query = `
-            SELECT id, name, category, longitude as lng, latitude as lat 
-            FROM locations 
-            WHERE name ILIKE $1 OR description ILIKE $1 
-            LIMIT 5
+            SELECT id, name, category, longitude as lng, latitude as lat
+            FROM locations
+            WHERE COALESCE(kind, 'place') <> 'junction'
+              AND name IS NOT NULL
+              AND btrim(name) <> ''
+              AND (name ILIKE $1 OR description ILIKE $1)
+            ORDER BY (lower(name) = lower($2)) DESC, char_length(name) ASC, id ASC
+            LIMIT 8
         `;
-        const result = await pool.query(query, [`%${keyword}%`]);
+        const result = await pool.query(query, [`%${keyword}%`, keyword]);
         res.json(result.rows); // 确保返回的是 [{id, name, lng, lat}, ...]
     } catch (err) {
         console.error('搜索出错:', err);
@@ -119,8 +132,15 @@ app.get('/api/navigation/route', async (req, res) => {
         let costField = 'flow_noon';
         if (hour >= 6 && hour < 11) costField = 'flow_morning';
         else if (hour >= 17 && hour < 22) costField = 'flow_evening';
+        const weightColumn = {
+            flow_morning: 'cost_morning',
+            flow_noon: 'cost_noon',
+            flow_evening: 'cost_evening'
+        }[costField];
 
-        const { rows: edges } = await pool.query(`SELECT source_node, target_node, ${costField} as weight FROM view_bidirectional_paths`);
+        const { rows: edges } = await pool.query(
+            `SELECT source_node, target_node, COALESCE(${weightColumn}, distance, 1) AS weight FROM view_bidirectional_paths`
+        );
         const result = findShortestPath(edges, startId, endId);
 
         if (startId === endId) {
@@ -142,7 +162,7 @@ app.get('/api/navigation/route', async (req, res) => {
         }]));
         const waypoints = result.nodes
             .map(id => placeById.get(Number(id)))
-            .filter(Boolean);
+            .filter(point => point && point.name);
 
         const { rows: edgeRows } = await pool.query(
             `SELECT source_node, target_node, distance, ST_AsGeoJSON(geom) AS geom
@@ -150,7 +170,7 @@ app.get('/api/navigation/route', async (req, res) => {
              WHERE source_node = ANY($1::int[]) AND target_node = ANY($1::int[])`,
             [result.nodes]
         );
-        const assembled = assembleRouteGeometry(result.nodes, waypoints, edgeRows);
+        const assembled = assembleRouteGeometry(result.nodes, [...placeById.values()], edgeRows);
         if (!assembled || assembled.coordinates.length < 2) {
             return res.status(404).json({ message: '路径坐标不完整' });
         }
@@ -483,8 +503,30 @@ app.delete('/api/admin/edges/:id', adminAuth, async (req, res) => {
     }
 });
 
+let osmImporting = false;
+app.post('/api/admin/import-osm', adminAuth, async (req, res) => {
+    if (osmImporting) return res.status(409).json({ error: '同步正在进行，请稍后再试' });
+    osmImporting = true;
+    try {
+        const summary = await importOsm(pool);
+        res.json({
+            message: `已同步 ${summary.buildings} 栋建筑、${summary.roads} 条步行路。点评、照片和失物招领都还在。`,
+            ...summary
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: err.message || '同步失败' });
+    } finally {
+        osmImporting = false;
+    }
+});
+
 // --- 启动服务器 ---
 const PORT = 3000;
-app.listen(PORT, () => {
-    console.log(`🚀 湘大导航系统后端运行在 http://localhost:${PORT}`);
-});
+ensureMapSchema(pool)
+    .catch(err => console.error('地图字段检查失败：', err.message))
+    .finally(() => {
+        app.listen(PORT, () => {
+            console.log(`🚀 湘大导航系统后端运行在 http://localhost:${PORT}`);
+        });
+    });

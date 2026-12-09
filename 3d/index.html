@@ -537,6 +537,11 @@
             </div>
             <!-- 新增地点 -->
             <div class="admin-section">
+                <h4>同步校园地图</h4>
+                <p style="font-size:12px;line-height:1.5;margin:0 0 8px">从 OpenStreetMap 一次导入校园建筑轮廓和步行路。已有点评、照片和失物招领会保留。</p>
+                <button id="osm-sync-btn" class="btn-submit" onclick="syncFromOsm()" style="width:100%">同步 OpenStreetMap</button>
+            </div>
+            <div class="admin-section">
                 <h4>➕ 新增建筑/地点</h4>
                 <div class="admin-form">
                     <label>名称 <span style="color:#e74c3c">*</span></label>
@@ -555,6 +560,8 @@
                             <input type="number" id="new-loc-lat" placeholder="27.882" step="0.000001">
                         </div>
                     </div>
+                    <button type="button" onclick="startPickLocation()" style="width:100%;margin-top:6px;padding:8px;border:1px solid #f1aac6;border-radius:4px;background:#fff0f6;cursor:pointer">在地图上选点</button>
+                    <p id="pick-loc-hint" style="display:none;font-size:12px;margin:6px 0 0">在地图上点击要添加的位置</p>
                     <label>高度（米）</label>
                     <input type="number" id="new-loc-height" placeholder="15" step="0.1" value="10">
                     <button class="btn-submit" onclick="createLocation()" style="width:100%;margin-top:10px">➕ 新增建筑</button>
@@ -689,6 +696,27 @@ const API_BASE = 'http://localhost:3000';
 let currentSelectedLocation = null;
 let adminToken = null;
 let allLocations = []; // 缓存全部点位，供搜索下拉使用
+let locationMarkers = [];
+let pickingLocation = false;
+
+map.on('click', (event) => {
+    if (!pickingLocation) return;
+    const lngLat = event.lngLat;
+    setTimeout(() => {
+        if (!pickingLocation) return;
+        pickingLocation = false;
+        document.getElementById('new-loc-lng').value = lngLat.lng.toFixed(6);
+        document.getElementById('new-loc-lat').value = lngLat.lat.toFixed(6);
+        document.getElementById('pick-loc-hint').style.display = 'none';
+        map.getCanvas().style.cursor = '';
+    }, 0);
+});
+
+function startPickLocation() {
+    pickingLocation = true;
+    document.getElementById('pick-loc-hint').style.display = 'block';
+    map.getCanvas().style.cursor = 'crosshair';
+}
 
 // ════════════════════════════════
 //  功能1：搜索 + 下拉提示
@@ -704,7 +732,7 @@ function onSearchInput() {
     searchTimer = setTimeout(async () => {
         // 先用本地缓存做即时过滤（零延迟体验）
         let matched = allLocations.filter(loc =>
-            loc.name.includes(kw) || (loc.category && loc.category.includes(kw))
+            (loc.name && loc.name.includes(kw)) || (loc.category && loc.category.includes(kw) && loc.name)
         ).slice(0, 6);
 
         // 本地缓存无结果时请求后端（能匹配 description 等更多字段）
@@ -1169,13 +1197,28 @@ function footprintRing(lng, lat, sideM) {
     ];
 }
 
+function outlineRing(b) {
+    let footprint = b.footprint;
+    if (typeof footprint === 'string' && footprint) {
+        try { footprint = JSON.parse(footprint); } catch (_) { footprint = null; }
+    }
+    const outer = footprint && footprint.type === 'Polygon' ? footprint.coordinates[0]
+        : footprint && footprint.type === 'MultiPolygon' && footprint.coordinates[0] ? footprint.coordinates[0][0]
+        : null;
+    if (outer && outer.length >= 4) return outer;
+    const lng = parseFloat(b.longitude);
+    const lat = parseFloat(b.latitude);
+    if (Number.isNaN(lng) || Number.isNaN(lat)) return null;
+    const category = String(b.category || '');
+    return footprintRing(lng, lat, FOOTPRINT_M[category] || FOOTPRINT_M.default);
+}
+
 function campusBuildingCollection(buildings) {
     const features = [];
     for (const b of buildings) {
         const rawHeight = Number(b.height);
-        const lng = parseFloat(b.longitude);
-        const lat = parseFloat(b.latitude);
-        if (!(rawHeight > 0) || Number.isNaN(lng) || Number.isNaN(lat)) continue;
+        const ring = outlineRing(b);
+        if (!(rawHeight > 0) || !ring) continue;
         const category = String(b.category || '');
         features.push({
             type: 'Feature',
@@ -1184,10 +1227,7 @@ function campusBuildingCollection(buildings) {
                 height: Math.min(rawHeight, MAX_DISPLAY_HEIGHT),
                 color: CATEGORY_COLOR[category] || CATEGORY_COLOR.default
             },
-            geometry: {
-                type: 'Polygon',
-                coordinates: [footprintRing(lng, lat, FOOTPRINT_M[category] || FOOTPRINT_M.default)]
-            }
+            geometry: { type: 'Polygon', coordinates: [ring] }
         });
     }
     return { type: 'FeatureCollection', features };
@@ -1213,6 +1253,7 @@ function syncCampusBuildings() {
         }
     });
     map.on('click', 'campus-buildings', (event) => {
+        if (pickingLocation) return;
         const id = event.features && event.features[0] && event.features[0].properties.id;
         if (id != null) showLocationDetail(Number(id));
     });
@@ -1225,27 +1266,52 @@ function syncCampusBuildings() {
 // ════════════════════════════════
 map.on('load', async () => {
     try {
-        const res       = await fetch(`${API_BASE}/api/map/buildings`);
+        const res = await fetch(`${API_BASE}/api/map/buildings`);
         const buildings = await res.json();
-        allLocations    = buildings; // 缓存，供搜索下拉直接使用
-
-        buildings.forEach(b => {
-            const el = document.createElement('div');
-            Object.assign(el.style, {
-                width: '12px', height: '12px', backgroundColor: '#ef4c4c',
-                borderRadius: '50%', cursor: 'pointer',
-                border: '2px solid white', boxShadow: '0 1px 4px rgba(0,0,0,0.3)'
-            });
-            new maplibregl.Marker(el)
-                .setLngLat([parseFloat(b.longitude), parseFloat(b.latitude)])
-                .addTo(map);
-            el.addEventListener('click', () => showLocationDetail(b.id));
-        });
-        syncCampusBuildings();
+        if (!Array.isArray(buildings)) throw new Error('建筑数据无效');
+        renderLocations(buildings);
     } catch (err) {
         console.error('加载点位失败:', err);
     }
 });
+
+function renderLocations(buildings) {
+    allLocations = buildings;
+    clearLocationMarkers();
+    buildings.forEach(b => addMarkerToMap(b));
+    syncCampusBuildings();
+    if (document.getElementById('admin-loc-select')) populateAdminLocSelect();
+}
+
+function clearLocationMarkers() {
+    locationMarkers.forEach(marker => marker.remove());
+    locationMarkers = [];
+}
+
+async function syncFromOsm() {
+    if (!adminToken) return alert('请先登录管理员');
+    if (!confirm('将从 OpenStreetMap 重建校园建筑和步行路。点评、照片和失物招领会保留，手画的旧路段会被替换。')) return;
+    const button = document.getElementById('osm-sync-btn');
+    button.disabled = true;
+    button.textContent = '正在同步…';
+    try {
+        const res = await fetch(`${API_BASE}/api/admin/import-osm`, {
+            method: 'POST',
+            headers: { 'x-admin-token': adminToken }
+        });
+        const data = await res.json();
+        if (!res.ok) return alert(data.error || '同步失败');
+        alert(data.message);
+        const buildingsRes = await fetch(`${API_BASE}/api/map/buildings`);
+        const buildings = await buildingsRes.json();
+        if (Array.isArray(buildings)) renderLocations(buildings);
+    } catch (_) {
+        alert('同步失败，请确认服务器能访问 OpenStreetMap');
+    } finally {
+        button.disabled = false;
+        button.textContent = '同步 OpenStreetMap';
+    }
+}
 
 // ════════════════════════════════
 //  工具：HTML 转义（防 XSS）
@@ -1278,7 +1344,7 @@ function switchTab(tabId, btn) {
 function populateAdminLocSelect() {
     const sel = document.getElementById('admin-loc-select');
     sel.innerHTML = '<option value="">— 选择地点 —</option>'
-        + allLocations.map(l => `<option value="${l.id}">${escHtml(l.name)} (ID:${l.id})</option>`).join('');
+        + allLocations.filter(l => l.name).map(l => `<option value="${l.id}">${escHtml(l.name)} (ID:${l.id})</option>`).join('');
 }
 
 function onAdminLocSelect() {
@@ -1345,7 +1411,7 @@ async function createLocation() {
         alert(data.message);
         // 追加到本地缓存并刷新地图marker
         allLocations.push(data.location);
-        addMarkerToMap(data.location);
+        addMarkerToMap(data.location, { fly: true });
         syncCampusBuildings();
         // 清空表单
         ['new-loc-name','new-loc-desc','new-loc-category','new-loc-lng','new-loc-lat'].forEach(id => {
@@ -1356,18 +1422,23 @@ async function createLocation() {
     } catch (_) { alert('新增失败'); }
 }
 
-function addMarkerToMap(b) {
+function addMarkerToMap(b, options = {}) {
+    if (!b || !b.name || b.longitude == null || b.latitude == null) return;
     const el = document.createElement('div');
     Object.assign(el.style, {
         width: '12px', height: '12px', backgroundColor: '#ef4c4c',
         borderRadius: '50%', cursor: 'pointer',
         border: '2px solid white', boxShadow: '0 1px 4px rgba(0,0,0,0.3)'
     });
-    new maplibregl.Marker(el)
+    const marker = new maplibregl.Marker(el)
         .setLngLat([parseFloat(b.longitude), parseFloat(b.latitude)])
         .addTo(map);
-    el.addEventListener('click', () => showLocationDetail(b.id));
-    map.flyTo({ center: [parseFloat(b.longitude), parseFloat(b.latitude)], zoom: 17 });
+    locationMarkers.push(marker);
+    el.addEventListener('click', () => {
+        if (pickingLocation) return;
+        showLocationDetail(b.id);
+    });
+    if (options.fly) map.flyTo({ center: [parseFloat(b.longitude), parseFloat(b.latitude)], zoom: 17 });
 }
 
 async function deleteLocation() {
@@ -1382,12 +1453,8 @@ async function deleteLocation() {
         const data = await res.json();
         alert(data.message || '已删除');
         allLocations = allLocations.filter(l => l.id !== id);
-        syncCampusBuildings();
-        document.getElementById('admin-loc-select').value = '';
+        renderLocations(allLocations);
         document.getElementById('admin-loc-edit-form').style.display = 'none';
-        populateAdminLocSelect();
-        // 提示用户刷新页面重建markers
-        alert('地点已删除，请刷新页面以更新地图标记');
     } catch (_) { alert('删除失败'); }
 }
 
