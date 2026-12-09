@@ -43,13 +43,13 @@ async function migrate() {
                 `INSERT INTO locations (id, name, category, longitude, latitude, height, description) 
                  VALUES ($1, $2, $3, $4, $5, $6, $7)`,
                 [
-                    loc.id, 
-                    loc.name, 
-                    '校园建筑',            // 默认分类
-                    loc.y,                // 你的 JSON 中 y 对应经度 (112.x)
-                    loc.x,                // 你的 JSON 中 x 对应纬度 (27.x)
-                    loc.height || 10.0,    // 高度，默认为 10
-                    loc.desc || ''        // 描述
+                    loc.id,
+                    loc.name,
+                    loc.category || '校园建筑',
+                    loc.y,                // JSON 中 y 对应经度 (112.x)
+                    loc.x,                // JSON 中 x 对应纬度 (27.x)
+                    loc.height ?? 10.0,   // 保留 0（广场、水面不拔高）；缺省才用 10
+                    loc.desc || ''
                 ]
             );
             console.log(`已导入建筑: ${loc.name}`);
@@ -71,6 +71,27 @@ async function migrate() {
                 ]
             );
         }
+
+        // 用两端地点连成路段几何。JSON 没有弯道折点，所以目前是直线；
+        // 以后 geom 里写入折点时，规划接口会原样沿着这条线画。
+        console.log("正在生成路段几何...");
+        await client.query(`
+            UPDATE edges e
+            SET geom = ST_SetSRID(
+                ST_MakeLine(
+                    ST_MakePoint(l1.longitude, l1.latitude),
+                    ST_MakePoint(l2.longitude, l2.latitude)
+                ),
+                4326
+            )
+            FROM locations l1, locations l2
+            WHERE e.source_node = l1.id
+              AND e.target_node = l2.id
+              AND l1.longitude IS NOT NULL
+              AND l1.latitude IS NOT NULL
+              AND l2.longitude IS NOT NULL
+              AND l2.latitude IS NOT NULL
+        `);
 
         await client.query('COMMIT');
         console.log("✅ 迁移成功！所有数据已成功转入 PostgreSQL 数据库。");

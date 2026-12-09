@@ -4,7 +4,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const multer = require('multer');
-const { findShortestPath } = require('./navigation');
+const { findShortestPath, assembleRouteGeometry } = require('./navigation');
 
 const app = express();
 const upload = multer({ dest: 'uploads/' });
@@ -121,20 +121,50 @@ app.get('/api/navigation/route', async (req, res) => {
         else if (hour >= 17 && hour < 22) costField = 'flow_evening';
 
         const { rows: edges } = await pool.query(`SELECT source_node, target_node, ${costField} as weight FROM view_bidirectional_paths`);
-        const result = findShortestPath(edges, parseInt(start), parseInt(end));
+        const result = findShortestPath(edges, startId, endId);
 
-        const { rows: coords } = await pool.query(
-            `SELECT id, longitude as lng, latitude as lat FROM locations WHERE id = ANY($1) ORDER BY array_position($1, id)`,
+        if (startId === endId) {
+            return res.status(404).json({ message: '起点和终点是同一个地点' });
+        }
+        if (!result.nodes || result.nodes.length < 2) {
+            return res.status(404).json({ message: '这两点之间没有可通行的路线' });
+        }
+
+        const { rows: placeRows } = await pool.query(
+            `SELECT id, name, longitude as lng, latitude as lat FROM locations WHERE id = ANY($1)`,
             [result.nodes]
         );
+        const placeById = new Map(placeRows.map(row => [Number(row.id), {
+            id: Number(row.id),
+            name: row.name,
+            lng: row.lng == null ? null : Number(row.lng),
+            lat: row.lat == null ? null : Number(row.lat)
+        }]));
+        const waypoints = result.nodes
+            .map(id => placeById.get(Number(id)))
+            .filter(Boolean);
+
+        const { rows: edgeRows } = await pool.query(
+            `SELECT source_node, target_node, distance, ST_AsGeoJSON(geom) AS geom
+             FROM edges
+             WHERE source_node = ANY($1::int[]) AND target_node = ANY($1::int[])`,
+            [result.nodes]
+        );
+        const assembled = assembleRouteGeometry(result.nodes, waypoints, edgeRows);
+        if (!assembled || assembled.coordinates.length < 2) {
+            return res.status(404).json({ message: '路径坐标不完整' });
+        }
 
         res.json({
             period: costField,
             pathNodes: result.nodes,
-            coordinates: coords.map(c => [parseFloat(c.lng), parseFloat(c.lat)]),
+            waypoints,
+            coordinates: assembled.coordinates,
+            distanceMeters: assembled.distanceMeters,
             totalCost: result.cost
         });
     } catch (err) {
+        console.error('路径计算失败:', err);
         res.status(500).json({ message: '路径计算失败' });
     }
 });
