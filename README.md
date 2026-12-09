@@ -25,6 +25,15 @@
     node migrate.js
 ```
 
+如果要直接使用校园里的真实建筑和步行路，可以改跑同步。同步保留点评、照片和失物招领，并换成 OpenStreetMap 的步行路。服务器需要能访问外网。
+
+```powershell
+    cd navi-server
+    node import-osm.js
+```
+
+也可以在管理员面板里点「同步 OpenStreetMap」。地图上没有的地点，用「在地图上选点」补上，不用手填经纬度。
+
 ---
 
 ### 后端服务配置

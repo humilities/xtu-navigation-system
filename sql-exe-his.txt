@@ -105,3 +105,10 @@ ALTER TABLE location_reviews ADD COLUMN status INTEGER DEFAULT 0;
 
 -- 将 type 字段从数字类型改为字符串类型
 ALTER TABLE lost_and_found ALTER COLUMN type TYPE VARCHAR(20);
+
+-- OpenStreetMap 同步：用编号去重，路口不参与地点展示，建筑保存真实轮廓
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS osm_id TEXT;
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'place';
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS footprint geometry(Geometry, 4326);
+CREATE UNIQUE INDEX IF NOT EXISTS locations_osm_id_key ON locations (osm_id);
+ALTER TABLE edges ADD COLUMN IF NOT EXISTS origin TEXT DEFAULT 'manual';
