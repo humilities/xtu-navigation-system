@@ -9,6 +9,20 @@ const {
     ensureMapSchema
 } = require('./osm');
 
+async function syncSerial(client, table) {
+    const sequence = await client.query(`SELECT pg_get_serial_sequence($1, 'id') AS name`, [table]);
+    const name = sequence.rows[0] && sequence.rows[0].name;
+    if (!name) return;
+    await client.query(
+        `SELECT setval(
+            $1::regclass,
+            COALESCE((SELECT MAX(id) FROM ${table}), 1),
+            (SELECT EXISTS (SELECT 1 FROM ${table}))
+         )`,
+        [name]
+    );
+}
+
 async function columnExists(db, table, column) {
     const result = await db.query(
         `SELECT 1 FROM information_schema.columns
@@ -40,6 +54,9 @@ async function importOsm(pool) {
         // 路口和全部路段每次重建。地点、点评、照片、失物招领保留。
         await client.query(`DELETE FROM locations WHERE kind = 'junction'`);
         await client.query(`DELETE FROM edges`);
+        // 旧的 migrate 用指定 id 导入，序号会停在 1，接着插入就会撞上 locations_pkey。
+        await syncSerial(client, 'locations');
+        await syncSerial(client, 'edges');
 
         const manual = await client.query(
             `SELECT id, name, longitude AS lng, latitude AS lat, height, category

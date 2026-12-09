@@ -93,6 +93,21 @@ async function migrate() {
               AND l2.latitude IS NOT NULL
         `);
 
+        await client.query(`
+            SELECT setval(
+                pg_get_serial_sequence('locations', 'id'),
+                COALESCE((SELECT MAX(id) FROM locations), 1),
+                TRUE
+            )
+        `);
+        await client.query(`
+            SELECT setval(
+                pg_get_serial_sequence('edges', 'id'),
+                COALESCE((SELECT MAX(id) FROM edges), 1),
+                TRUE
+            )
+        `);
+
         await client.query('COMMIT');
         console.log("✅ 迁移成功！所有数据已成功转入 PostgreSQL 数据库。");
 
