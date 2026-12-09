@@ -6,7 +6,9 @@ const {
     namesMatch,
     matchManualPlaces,
     pointInRing,
-    polylineMeters
+    polylineMeters,
+    usableOverpassPayload,
+    parseOsmMap
 } = require('./osm');
 
 function assert(condition, message) {
@@ -101,5 +103,27 @@ const paired = matchManualPlaces(
 );
 assert(paired.matches.length === 1 && paired.matches[0].placeId === 3, 'match manual library');
 assert(paired.fresh.length === 0, 'matched building is not inserted again');
+
+assert(!usableOverpassPayload({ elements: [], osm3s: { timestamp_osm_base: '2026-12-09T11:46:06Z' } }), 'empty payload');
+assert(!usableOverpassPayload({ elements: [{ type: 'way' }], osm3s: { timestamp_osm_base: '119057' } }), 'stale mirror');
+assert(usableOverpassPayload({ elements: [{ type: 'way' }], osm3s: { timestamp_osm_base: '2026-12-09T11:46:06Z' } }), 'usable payload');
+
+const parsedMap = parseOsmMap(`<?xml version="1.0"?>
+<osm>
+ <node id="1" lat="27.8800000" lon="112.8500000"/>
+ <node id="2" lat="27.8801000" lon="112.8500000"/>
+ <node id="3" lat="27.8801000" lon="112.8501000"/>
+ <node id="4" lat="27.8800000" lon="112.8500000"/>
+ <way id="9">
+  <nd ref="1"/>
+  <nd ref="2"/>
+  <nd ref="3"/>
+  <nd ref="4"/>
+  <tag k="building" v="yes"/>
+  <tag k="name" v="第一教学楼"/>
+ </way>
+</osm>`);
+assert(parsedMap.elements.length === 1 && parsedMap.elements[0].tags.name === '第一教学楼', 'parse map xml');
+assert(parsedMap.elements[0].geometry.length === 4, 'way geometry');
 
 console.log('osm tests ok');

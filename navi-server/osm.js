@@ -3,8 +3,7 @@ const CAMPUS_BBOX = { south: 27.876, west: 112.845, north: 27.896, east: 112.872
 
 const OVERPASS_ENDPOINTS = [
     'https://overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
-    'https://overpass.osm.ch/api/interpreter'
+    'https://overpass.kumi.systems/api/interpreter'
 ];
 
 const WALKABLE = new Set([
@@ -35,54 +34,158 @@ const SCHEMA_STATEMENTS = [
         FROM edges`
 ];
 
-function campusQuery(bbox = CAMPUS_BBOX) {
-    const { south, west, north, east } = bbox;
-    return `
-[out:json][timeout:90];
+function bboxClause(bbox = CAMPUS_BBOX) {
+    return `${bbox.south},${bbox.west},${bbox.north},${bbox.east}`;
+}
+
+function buildingQuery(bbox = CAMPUS_BBOX) {
+    const box = bboxClause(bbox);
+    return `[out:json][timeout:90];
 (
-  way["building"](${south},${west},${north},${east});
-  relation["building"](${south},${west},${north},${east});
-  way["highway"](${south},${west},${north},${east});
+  way["building"](${box});
+  relation["building"](${box});
 );
 out geom;
 `;
 }
 
-async function fetchOverpass(bbox = CAMPUS_BBOX) {
-    const body = new URLSearchParams({ data: campusQuery(bbox) });
-    let lastError = null;
-    for (const endpoint of OVERPASS_ENDPOINTS) {
-        try {
-            const response = await fetch(endpoint, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-                    'User-Agent': 'xtu-navigation-system/1.0 (campus map import)',
-                    'Accept': 'application/json'
-                },
-                body,
-                signal: AbortSignal.timeout(120000)
-            });
-            const text = await response.text();
-            if (!response.ok || text.trim().startsWith('<') || text.trim().startsWith('#')) {
-                lastError = new Error(`${endpoint} 返回 ${response.status}`);
-                continue;
+function highwayQuery(bbox = CAMPUS_BBOX) {
+    return `[out:json][timeout:90];
+way["highway"](${bboxClause(bbox)});
+out geom;
+`;
+}
+
+function usableOverpassPayload(data) {
+    if (!data || !Array.isArray(data.elements) || data.elements.length === 0) return false;
+    const stamp = data.osm3s && String(data.osm3s.timestamp_osm_base || '');
+    if (stamp && !/^\d{4}-\d{2}-\d{2}/.test(stamp)) return false;
+    return true;
+}
+
+function delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function requestOverpass(endpoint, query) {
+    const url = `${endpoint}?${new URLSearchParams({ data: query })}`;
+    const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+            'User-Agent': 'xtu-navigation-system/1.0 (campus map import)',
+            'Accept': 'application/json'
+        },
+        signal: AbortSignal.timeout(120000)
+    });
+    const text = await response.text();
+    const host = new URL(endpoint).host;
+    if (!response.ok || text.trim().startsWith('<') || text.trim().startsWith('#')) {
+        throw new Error(`${host} 返回 ${response.status}`);
+    }
+    let data;
+    try {
+        data = JSON.parse(text);
+    } catch (_) {
+        throw new Error(`${host} 返回的不是地图数据`);
+    }
+    if (!usableOverpassPayload(data)) {
+        throw new Error(`${host} 没有返回校园数据`);
+    }
+    return data;
+}
+
+async function fetchQuery(query, label) {
+    const errors = [];
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        for (const endpoint of OVERPASS_ENDPOINTS) {
+            const host = new URL(endpoint).host;
+            try {
+                console.log(`正在读取${label}（${host}，第 ${attempt} 次）`);
+                return await requestOverpass(endpoint, query);
+            } catch (err) {
+                errors.push(err.message);
+                console.warn(`未成功：${err.message}`);
             }
-            const data = JSON.parse(text);
-            if (!Array.isArray(data.elements)) {
-                lastError = new Error(`${endpoint} 没有返回地图要素`);
-                continue;
-            }
-            if (data.elements.length === 0) {
-                lastError = new Error(`${endpoint} 没有返回校园数据`);
-                continue;
-            }
-            return data;
-        } catch (err) {
-            lastError = err;
+        }
+        if (attempt < 3) await delay(4000 * attempt);
+    }
+    throw new Error(`OpenStreetMap 暂时不可用：${errors[errors.length - 1]}`);
+}
+
+function decodeXml(value) {
+    return String(value)
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+}
+
+function parseOsmMap(xml) {
+    const nodes = new Map();
+    const nodeRe = /<node\b([^>]*?)\/?>/g;
+    let match;
+    while ((match = nodeRe.exec(xml))) {
+        const attrs = match[1];
+        const id = /id="(\d+)"/.exec(attrs);
+        const lat = /lat="([^"]+)"/.exec(attrs);
+        const lon = /lon="([^"]+)"/.exec(attrs);
+        if (!id || !lat || !lon) continue;
+        nodes.set(id[1], { lat: Number(lat[1]), lon: Number(lon[1]) });
+    }
+
+    const elements = [];
+    const wayRe = /<way\b([^>]*)>([\s\S]*?)<\/way>/g;
+    while ((match = wayRe.exec(xml))) {
+        const id = /id="(\d+)"/.exec(match[1]);
+        if (!id) continue;
+        const body = match[2];
+        const tags = {};
+        const tagRe = /<tag k="([^"]*)" v="([^"]*)"\s*\/>/g;
+        let tag;
+        while ((tag = tagRe.exec(body))) tags[decodeXml(tag[1])] = decodeXml(tag[2]);
+        const geometry = [];
+        const ndRe = /<nd ref="(\d+)"\s*\/>/g;
+        let nd;
+        while ((nd = ndRe.exec(body))) {
+            const point = nodes.get(nd[1]);
+            if (point) geometry.push(point);
+        }
+        if (geometry.length >= 2) {
+            elements.push({ type: 'way', id: Number(id[1]), tags, geometry });
         }
     }
-    throw new Error(`OpenStreetMap 暂时不可用：${lastError ? lastError.message : '未知错误'}`);
+    return { elements };
+}
+
+async function fetchOsmMap(bbox = CAMPUS_BBOX) {
+    const url = `https://api.openstreetmap.org/api/0.6/map?bbox=${bbox.west},${bbox.south},${bbox.east},${bbox.north}`;
+    console.log('正在下载校园地图…');
+    const response = await fetch(url, {
+        headers: {
+            'User-Agent': 'xtu-navigation-system/1.0 (campus map import)',
+            'Accept': 'application/xml'
+        },
+        signal: AbortSignal.timeout(120000)
+    });
+    const text = await response.text();
+    if (!response.ok || !text.includes('<osm')) {
+        throw new Error(`地图接口返回 ${response.status}`);
+    }
+    const data = parseOsmMap(text);
+    if (data.elements.length === 0) throw new Error('校园地图里没有建筑或道路');
+    return data;
+}
+
+async function fetchOverpass(bbox = CAMPUS_BBOX) {
+    try {
+        return await fetchOsmMap(bbox);
+    } catch (err) {
+        console.warn(`地图接口未成功：${err.message}，改用查询服务重试`);
+    }
+    const buildings = await fetchQuery(buildingQuery(bbox), '建筑');
+    const highways = await fetchQuery(highwayQuery(bbox), '步行路');
+    return { elements: [...buildings.elements, ...highways.elements] };
 }
 
 function normalizeName(value) {
@@ -374,7 +477,10 @@ async function ensureMapSchema(db) {
 module.exports = {
     CAMPUS_BBOX,
     SCHEMA_STATEMENTS,
-    campusQuery,
+    buildingQuery,
+    highwayQuery,
+    usableOverpassPayload,
+    parseOsmMap,
     fetchOverpass,
     parseOverpass,
     buildRoadEdges,
