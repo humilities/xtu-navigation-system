@@ -97,7 +97,7 @@ async function importOsm(pool) {
             const chunk = roads.junctions.slice(offset, offset + 200);
             const inserted = await client.query(
                 `INSERT INTO locations (name, category, longitude, latitude, height, description, osm_id, kind)
-                 SELECT NULL, 'junction', lng, lat, 0, '', osm_id, 'junction'
+                 SELECT '', 'junction', lng, lat, 0, '', osm_id, 'junction'
                  FROM unnest($1::float8[], $2::float8[], $3::text[]) AS point(lng, lat, osm_id)
                  RETURNING id, osm_id`,
                 [
@@ -178,7 +178,10 @@ async function updatePlace(client, id, building, existing) {
         `UPDATE locations SET
             osm_id = $2,
             kind = 'place',
-            name = CASE WHEN name IS NULL OR btrim(name) = '' THEN $3 ELSE name END,
+            name = CASE
+                WHEN $3 IS NOT NULL AND btrim($3) <> '' AND (name IS NULL OR btrim(name) = '') THEN $3
+                ELSE name
+            END,
             category = CASE WHEN $4::boolean THEN category ELSE $5 END,
             height = CASE WHEN $6::boolean THEN height ELSE $7 END,
             footprint = ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8), 4326)),
@@ -208,7 +211,7 @@ async function insertPlace(client, building) {
                    ST_Centroid(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326))) AS center
          ) AS shape
          ON CONFLICT (osm_id) DO UPDATE SET
-            name = COALESCE(EXCLUDED.name, locations.name),
+            name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE locations.name END,
             category = CASE WHEN locations.category IS NULL OR locations.category = '校园建筑' THEN EXCLUDED.category ELSE locations.category END,
             height = CASE WHEN $6::boolean THEN EXCLUDED.height ELSE locations.height END,
             footprint = EXCLUDED.footprint,
@@ -216,7 +219,7 @@ async function insertPlace(client, building) {
             latitude = EXCLUDED.latitude,
             kind = 'place'`,
         [
-            building.name,
+            building.name || '',
             building.category,
             building.height,
             building.osmId,
